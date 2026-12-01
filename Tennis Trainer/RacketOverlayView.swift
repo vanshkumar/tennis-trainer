@@ -86,11 +86,11 @@ struct RacketTrackingOverlay: View {
 
   var body: some View {
     if let track = manager.racketTrack, track.identity != expired,
-       CACurrentMediaTime() - track.ingressTime < RacketTrack.maximumAge {
+       CACurrentMediaTime() - track.frameHostTime < RacketTrack.maximumAge {
       RacketOverlayView(landmarks: track.landmarks, orientedSize: track.orientedSize,
                         trail: track.trail, placement: placement)
         .task(id: track.identity) {
-          let remaining = RacketTrack.maximumAge - (CACurrentMediaTime() - track.ingressTime)
+          let remaining = RacketTrack.maximumAge - (CACurrentMediaTime() - track.frameHostTime)
           do {
             if remaining > 0 { try await Task.sleep(for: .seconds(remaining)) }
             try Task.checkCancellation()

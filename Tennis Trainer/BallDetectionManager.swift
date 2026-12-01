@@ -16,14 +16,17 @@ final class BallDetectionManager: ObservableObject {
     let orientation: CGImagePropertyOrientation
     let sourceID: UUID
     let ingressTime: CFTimeInterval
+    let captureHostTime: CFTimeInterval?
 
     init(pixelBuffer: CVPixelBuffer, sourceTime: CMTime, orientation: CGImagePropertyOrientation,
-         sourceID: UUID, ingressTime: CFTimeInterval = CACurrentMediaTime()) {
+         sourceID: UUID, ingressTime: CFTimeInterval = CACurrentMediaTime(),
+         captureHostTime: CFTimeInterval? = nil) {
       self.pixelBuffer = pixelBuffer
       self.sourceTime = sourceTime
       self.orientation = orientation
       self.sourceID = sourceID
       self.ingressTime = ingressTime
+      self.captureHostTime = captureHostTime
     }
 
     var orientedSize: CGSize {
@@ -56,9 +59,11 @@ final class BallDetectionManager: ObservableObject {
     }
     var extractRacketPose: ((Input, FrameIdentity) -> PoseDetectionManager.FramePose)? = nil
     var analyzeRacket: (Input, PoseDetectionManager.FramePose) -> RacketLandmarks? = { _, _ in nil }
+    var preloadRacket: (() -> Void)?
     var publishPose: (PoseDetectionManager.FramePose) -> Void = { _ in }
     var reset: () -> Void = {}
     var bufferDiagnostics: () -> GridTrackNetDetector.Diagnostics = { .init(ringCount: 0, uniquePreparedBufferCount: 0) }
+    var now: () -> CFTimeInterval = CACurrentMediaTime
     var worker: (@escaping () -> Void) -> Void
     var publication: (@escaping () -> Void) -> Void
   }
@@ -93,6 +98,8 @@ final class BallDetectionManager: ObservableObject {
     var lease: Lease?
     var needsReset = false
     var analysisMode: AnalysisMode = .serve
+    var racketPreloadActive = false
+    var racketPreloadRequested = false
     var diagnostics = Diagnostics()
 
     func isCurrent(_ identity: FrameIdentity) -> Bool {
@@ -145,6 +152,7 @@ final class BallDetectionManager: ObservableObject {
   private let overlayTIndex: Int
   private let apexDetector = ServeTossApexDetector()
   private let state = State()
+  private var racketTiming = RacketTiming()
   private let compatibilitySourceID = UUID()
 
   var diagnostics: Diagnostics {
@@ -169,6 +177,12 @@ final class BallDetectionManager: ObservableObject {
     return apexDetector.diagnostics
   }
 
+  func racketTimingSnapshot(at now: CFTimeInterval) -> RacketTiming.Snapshot {
+    state.lock.lock()
+    defer { state.lock.unlock() }
+    return racketTiming.snapshot(at: now)
+  }
+
   // Change while ingress is stopped; camera/video then reopen a fresh generation.
   func setAnalysisMode(_ mode: AnalysisMode) {
     state.lock.lock()
@@ -180,6 +194,25 @@ final class BallDetectionManager: ObservableObject {
 
   func setPoseOnly(_ enabled: Bool) {
     setAnalysisMode(enabled ? .backhand : .serve)
+  }
+
+  func setRacketPreloadActive(_ active: Bool) {
+    guard let preload = dependencies.preloadRacket else { return }
+    state.lock.lock()
+    state.racketPreloadActive = active
+    let shouldSchedule = active && state.analysisMode == .racket && !state.racketPreloadRequested
+    if shouldSchedule { state.racketPreloadRequested = true }
+    state.lock.unlock()
+    guard shouldSchedule else { return }
+
+    dependencies.worker { [weak self] in
+      guard let self else { return }
+      state.lock.lock()
+      let stillActive = state.racketPreloadActive && state.analysisMode == .racket
+      if !stillActive { state.racketPreloadRequested = false }
+      state.lock.unlock()
+      if stillActive { autoreleasepool { preload() } }
+    }
   }
 
   convenience init(poseDetectionManager: PoseDetectionManager?, overlayTIndex: Int = 2,
@@ -220,7 +253,8 @@ final class BallDetectionManager: ObservableObject {
         ?? .init(identity: identity, joints: [:])
     }, analyzeRacket: { input, framePose in
       racket.detect(in: input.pixelBuffer, orientation: input.orientation, pose: framePose)
-    }, publishPose: { pose?.publish($0) }, reset: { grid.clear(); color.reset() },
+    }, preloadRacket: { racket.preload() }, publishPose: { pose?.publish($0) },
+    reset: { grid.clear(); color.reset() },
     bufferDiagnostics: { grid.diagnostics },
     worker: { queue.async(execute: $0) }, publication: { DispatchQueue.main.async(execute: $0) })
   }
@@ -265,6 +299,9 @@ final class BallDetectionManager: ObservableObject {
 
     let state = self.state
     let dependencies = self.dependencies
+    let captureTime = input.captureHostTime
+    let frameTime = captureTime ?? input.ingressTime
+    let deadline = mode == .racket && streamsFrame ? frameTime + RacketTrack.maximumAge : nil
     dependencies.worker { [weak self, state, dependencies] in
       guard self != nil else {
         state.release(owned)
@@ -278,7 +315,7 @@ final class BallDetectionManager: ObservableObject {
       var pose = PoseDetectionManager.FramePose(identity: owned.identity, joints: [:])
       var result: Analysis?
       var landmarks: RacketLandmarks?
-      if current {
+      if current && (deadline.map { dependencies.now() < $0 } ?? true) {
         let extractPose = mode == .racket
           ? dependencies.extractRacketPose ?? dependencies.extractPose : dependencies.extractPose
         let extracted = extractPose(input, owned.identity)
@@ -293,7 +330,7 @@ final class BallDetectionManager: ObservableObject {
           state.lock.lock()
           let stillCurrent = state.isCurrent(owned.identity)
           state.lock.unlock()
-          if stillCurrent {
+          if stillCurrent && (deadline.map { dependencies.now() < $0 } ?? true) {
             landmarks = autoreleasepool { dependencies.analyzeRacket(input, pose) }
           }
         }
@@ -309,7 +346,7 @@ final class BallDetectionManager: ObservableObject {
         defer { state.release(owned) }
         guard let self else { inspection?(nil); return }
         self.publish(completedResult, landmarks: completedLandmarks, mode: mode,
-                     observation: observation, lease: owned, inspection: inspection)
+                     observation: observation, captureTime: captureTime, lease: owned, inspection: inspection)
       }
     }
     return true
@@ -322,7 +359,7 @@ final class BallDetectionManager: ObservableObject {
   }
 
   private func publish(_ result: Analysis?, landmarks: RacketLandmarks?, mode: AnalysisMode,
-                       observation: PoseDetectionManager.FrameObservation, lease: Lease,
+                       observation: PoseDetectionManager.FrameObservation, captureTime: CFTimeInterval?, lease: Lease,
                        inspection: ((RacketLandmarks?) -> Void)?) {
     // Serializes reset against the short effect batch, never against Vision/model work.
     // Recursive locking permits a UI/callback subscriber to invalidate synchronously.
@@ -342,13 +379,16 @@ final class BallDetectionManager: ObservableObject {
       return
     }
     if mode == .racket {
-      if let landmarks, CACurrentMediaTime() - observation.ingressTime <= RacketTrack.maximumAge {
+      let publishedAt = dependencies.now()
+      let frameTime = captureTime ?? observation.ingressTime
+      if let landmarks, publishedAt - frameTime < RacketTrack.maximumAge {
         racketTrack = RacketTrack(landmarks: landmarks, orientedSize: observation.orientedSize,
-          identity: lease.identity, ingressTime: observation.ingressTime, pose: observation.pose, previous: racketTrack)
+          identity: lease.identity, frameHostTime: frameTime, pose: observation.pose, previous: racketTrack)
       } else if racketTrack != nil {
         racketTrack = nil
       }
       guard state.isCurrent(lease.identity) else { clearPublishedValues(); return }
+      racketTiming.record(at: publishedAt, captureTime: captureTime, overlay: racketTrack != nil)
       onFrameProcessed?()
       if !state.isCurrent(lease.identity) { clearPublishedValues() }
       return
@@ -382,6 +422,7 @@ final class BallDetectionManager: ObservableObject {
   func resetTrackingState(sourceID: UUID? = nil) {
     state.lock.lock()
     state.generation = UUID()
+    racketTiming = RacketTiming()
     if let sourceID { state.sourceID = sourceID }
     state.sequence = 0
     state.lastTime = nil

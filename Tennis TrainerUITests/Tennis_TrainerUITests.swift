@@ -144,6 +144,23 @@ final class Tennis_TrainerUITests: XCTestCase {
     }
 
     @MainActor
+    func testRacketTimingAppearsWhileLiveAndClearsOnStop() {
+        let app = XCUIApplication()
+        app.launchArguments = ["--practice-ui-scenario", "playback-overlay"]
+        app.launch()
+        app.buttons["Racket"].tap()
+        let action = app.buttons["camera.captureAction"]
+        let timing = app.descendants(matching: .any)["racket.liveTiming"].firstMatch
+        XCTAssertFalse(timing.exists)
+        action.tap()
+        XCTAssertTrue(timing.waitForExistence(timeout: 5))
+        XCTAssertTrue(timing.label.contains("Fresh overlays/s 0"))
+        action.tap()
+        assertLabel(app.staticTexts["camera.captureStatus"], "Status: Stopped")
+        XCTAssertFalse(timing.exists)
+    }
+
+    @MainActor
     func testRacketDrillShowsInspectionOnlyWhilePaused() {
         let app = XCUIApplication()
         app.launchArguments = ["--practice-ui-scenario", "playback-overlay"]

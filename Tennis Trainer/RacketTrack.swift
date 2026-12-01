@@ -11,7 +11,7 @@ struct RacketTrack {
   let landmarks: RacketLandmarks
   let orientedSize: CGSize
   let identity: BallDetectionManager.FrameIdentity
-  let ingressTime: CFTimeInterval
+  let frameHostTime: CFTimeInterval
 
   var trail: [CGPoint] { history.map(\.tip) }
 
@@ -41,11 +41,11 @@ struct RacketTrack {
   private let shoulders: ShoulderAnchor?
 
   init(landmarks: RacketLandmarks, orientedSize: CGSize, identity: BallDetectionManager.FrameIdentity,
-       ingressTime: CFTimeInterval, pose: PoseDetectionManager.FramePose, previous: RacketTrack?) {
+       frameHostTime: CFTimeInterval, pose: PoseDetectionManager.FramePose, previous: RacketTrack?) {
     self.landmarks = landmarks
     self.orientedSize = orientedSize
     self.identity = identity
-    self.ingressTime = ingressTime
+    self.frameHostTime = frameHostTime
     let shoulders = pose.identity == identity ? ShoulderAnchor(pose: pose, size: orientedSize) : nil
     self.shoulders = shoulders
     let time = identity.sourceTime

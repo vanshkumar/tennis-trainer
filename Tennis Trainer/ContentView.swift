@@ -6,6 +6,7 @@
 //
 
 import CoreMedia
+import QuartzCore
 import SwiftUI
 import Vision
 
@@ -147,7 +148,7 @@ struct ContentView: View {
             updateActiveContexts()
             
             cameraManager.onFrameProcessed = {
-                guard currentMode == .liveCamera, scenePhase == .active else { return }
+                guard currentMode == .liveCamera, currentDrill != .racket, scenePhase == .active else { return }
                 frameCount += 1
                 
                 let now = Date()
@@ -198,8 +199,13 @@ struct ContentView: View {
                 if currentMode == .videoPlayback { audioManager.cancelPendingBeeps() }
             }
         }
-        .onChange(of: videoPlayerManager.sourceID) { _, _ in playbackBackhand.clearCalibration() }
+        .onChange(of: videoPlayerManager.sourceID) { _, _ in
+            playbackBackhand.clearCalibration()
+            updateRacketPreload()
+        }
         .onDisappear {
+            cameraManager.ballDetectionManager?.setRacketPreloadActive(false)
+            videoPlayerManager.ballDetectionManager?.setRacketPreloadActive(false)
             audioManager.cancelPendingBeeps()
             cameraManager.setContextActive(false)
             videoImporter.cancel()
@@ -285,12 +291,19 @@ struct ContentView: View {
                 VStack {
                     HStack {
                         VStack(alignment: .leading) {
-                            Text("FPS: \(String(format: "%.1f", fps))")
-                                .foregroundColor(.white)
-                                .font(.caption)
-                            Text("Frames: \(frameCount)")
-                                .foregroundColor(.white)
-                                .font(.caption)
+                            if currentDrill == .racket {
+                                if cameraManager.isRecording, scenePhase == .active,
+                                   let manager = cameraManager.ballDetectionManager {
+                                    RacketTimingView(manager: manager)
+                                }
+                            } else {
+                                Text("FPS: \(String(format: "%.1f", fps))")
+                                    .foregroundColor(.white)
+                                    .font(.caption)
+                                Text("Frames: \(frameCount)")
+                                    .foregroundColor(.white)
+                                    .font(.caption)
+                            }
                             Text("Status: \(cameraManager.captureState.message)")
                                 .accessibilityIdentifier("camera.captureStatus")
                                 .foregroundColor(.white)
@@ -671,6 +684,7 @@ struct ContentView: View {
         if scenePhase != .active || currentMode != .videoPlayback { videoImporter.cancel() }
         cameraManager.setContextActive(scenePhase == .active && currentMode == .liveCamera)
         videoPlayerManager.setContextActive(scenePhase == .active && currentMode == .videoPlayback)
+        updateRacketPreload()
     }
 
     private func handleDrillChange() {
@@ -689,6 +703,14 @@ struct ContentView: View {
     private func updateAnalysisMode() {
         cameraManager.ballDetectionManager?.setAnalysisMode(currentDrill.analysisMode)
         videoPlayerManager.ballDetectionManager?.setAnalysisMode(currentDrill.analysisMode)
+        updateRacketPreload()
+    }
+
+    private func updateRacketPreload() {
+        let active = scenePhase == .active && currentDrill == .racket
+        cameraManager.ballDetectionManager?.setRacketPreloadActive(active && currentMode == .liveCamera)
+        videoPlayerManager.ballDetectionManager?.setRacketPreloadActive(
+            active && currentMode == .videoPlayback && videoPlayerManager.duration > 0)
     }
     
     private func formatTime(_ seconds: Double) -> String {
@@ -710,6 +732,29 @@ struct ContentView: View {
             return .yellow
         }
     }
+}
+
+private struct RacketTimingView: View {
+  let manager: BallDetectionManager
+
+  var body: some View {
+    TimelineView(.periodic(from: .now, by: 1)) { _ in
+      let timing = manager.racketTimingSnapshot(at: CACurrentMediaTime())
+      VStack(alignment: .leading) {
+        if let age = timing.p95Milliseconds {
+          Text("Frame age (p95) \(age, format: .number.precision(.fractionLength(0))) ms")
+        } else {
+          Text("Frame age (p95) —")
+        }
+        Text("Fresh overlays/s \(timing.overlaysPerSecond)")
+      }
+      .font(.caption.monospacedDigit())
+      .foregroundStyle(.white)
+      .accessibilityElement(children: .combine)
+      .accessibilityHint("Frame age measures from camera capture to the completed result, including misses.")
+      .accessibilityIdentifier("racket.liveTiming")
+    }
+  }
 }
 
 // Observe the nested publisher directly: resets redraw even without a new FPS tick.

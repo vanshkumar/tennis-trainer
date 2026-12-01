@@ -47,6 +47,11 @@ final class RacketDetector {
 
   static let isAvailable = TrainedRacketDetector.isAvailable || (modelURL(boxName) != nil && modelURL(landmarkName) != nil)
 
+  /// Called on the same serial worker as detection so both paths use the same loaded models.
+  func preload() {
+    if trainedDetector == nil { _ = models }
+  }
+
   func detect(in pixelBuffer: CVPixelBuffer, orientation: CGImagePropertyOrientation,
               pose: PoseDetectionManager.FramePose) -> RacketLandmarks? {
     autoreleasepool {

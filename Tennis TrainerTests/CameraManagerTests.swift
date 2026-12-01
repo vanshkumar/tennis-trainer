@@ -3,6 +3,29 @@ import AVFoundation
 @testable import Tennis_Trainer
 
 final class CameraManagerTests: XCTestCase {
+  func testCaptureHostTimeIncludesDeliveryDelayOnAnOffsetSourceClock() throws {
+    let clock = CMClockGetHostTimeClock()
+    let source = try CMTimebase(sourceClock: clock)
+    let sampleTime = CMTime(value: 10, timescale: 1)
+    let hostSampleTime = CMClockGetTime(clock)
+    try source.setRateAndAnchorTime(rate: 1, anchorTime: sampleTime, referenceTime: hostSampleTime)
+    let ingressTime = hostSampleTime.seconds + 0.150
+
+    let captured = try XCTUnwrap(CameraManager.captureHostTime(for: sampleTime, from: source,
+                                                              ingressTime: ingressTime))
+    XCTAssertEqual(ingressTime - captured, 0.150, accuracy: 0.000_001)
+  }
+
+  func testCaptureHostTimeFallsBackWhenClockIsMissingOrTimestampIsUnusable() {
+    let clock = CMClockGetHostTimeClock()
+    let now = CMClockGetTime(clock)
+    let future = CMTimeAdd(now, CMTime(value: 1, timescale: 1))
+    XCTAssertNil(CameraManager.captureHostTime(for: now, from: nil, ingressTime: now.seconds))
+    for time in [CMTime.invalid, .indefinite, future] {
+      XCTAssertNil(CameraManager.captureHostTime(for: time, from: clock, ingressTime: now.seconds))
+    }
+  }
+
   func testInjectedAndDefaultTestManagersNeverAllocateCaptureForPreviewOrStop() {
     let injected = CameraManager(dependencies: .init(session: { $0() }, drain: { $0() }, state: { $0() },
       stop: {}, attach: { _ in }, start: { false }, authorization: { .denied }))

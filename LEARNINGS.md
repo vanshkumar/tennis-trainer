@@ -252,3 +252,8 @@
 - Observation: Accelerating RF-DETR with mixed-precision activations changed three correct clip outcomes. Storing its weights in FP16 while retaining FP32 computation on CPU/GPU reproduced all 249 reference decisions with a 61 MB weight file. The final integrated Mac replay scored 17/29 on decoded MIT PNGs, 16/29 when AVAssetReader decoded the original MP4s and 46/124 across the harder frame views.
 - Action: Replay the actual image-input Core ML packages and the app's Swift preprocessing on the labeled frames after changing RF-DETR precision. Check the compressed file size and the individual frame outcomes before selecting the release package.
 - Confidence: high
+
+**2026-12-01 — Live racket latency and update rate**
+- Observation: On the M5 Pro, build 12 completed 95% of warmed 720p side-view analyses within 34 ms and drew about 21 rackets/s. On the wide 60 fps clip it completed 95% within 33 ms but drew only 2.3 rackets/s. Its first cold MIT overlay arrived after 1.91 s, and its old FPS counter counted misses.
+- Action: Measure frame age and fresh overlay rate together on paced clips and on the iPhone. Use the capture session clock for camera age, and measure first overlay separately from warmed frames.
+- Confidence: high

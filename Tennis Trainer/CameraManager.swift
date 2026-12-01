@@ -1,4 +1,5 @@
 import AVFoundation
+import QuartzCore
 import SwiftUI
 import Vision
 
@@ -504,11 +505,27 @@ extension CameraManager: AVCaptureVideoDataOutputSampleBufferDelegate {
     }
     
     func submitSampleBuffer(_ sampleBuffer: CMSampleBuffer, expectedGeneration: UUID? = nil) {
-        let time = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
-        guard let pixels = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
-        ballDetectionManager?.process(input: .init(
-            pixelBuffer: pixels, sourceTime: time, orientation: .right, sourceID: sourceID
-        ), expectedGeneration: expectedGeneration)
+      let ingressTime = CACurrentMediaTime()
+      let time = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
+      guard let pixels = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
+      let captureTime = Self.captureHostTime(for: time, from: backend?.session.synchronizationClock,
+                                             ingressTime: ingressTime)
+      ballDetectionManager?.process(input: .init(
+        pixelBuffer: pixels, sourceTime: time, orientation: .right, sourceID: sourceID,
+        ingressTime: ingressTime, captureHostTime: captureTime
+      ), expectedGeneration: expectedGeneration)
+    }
+
+    // Capture PTS uses the session clock. Host seconds share CACurrentMediaTime's timeline.
+    static func captureHostTime(for pts: CMTime, from clock: CMClockOrTimebase?,
+                                ingressTime: CFTimeInterval) -> CFTimeInterval? {
+      guard let clock, pts.isNumeric else { return nil }
+      let hostTime = CMSyncConvertTime(pts, from: clock, to: CMClockGetHostTimeClock())
+      let seconds = hostTime.seconds
+      guard hostTime.isNumeric, hostTime.epoch == 0, seconds >= 0, seconds <= ingressTime else {
+        return nil
+      }
+      return seconds
     }
 }
 

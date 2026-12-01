@@ -103,7 +103,7 @@ final class RacketTrackTests: XCTestCase {
       let id = trackIdentity(index, source: source, generation: generation)
       let pose = shoulderPose(id, center: sample.0, span: sample.1)
       track = RacketTrack(landmarks: landmarks(), orientedSize: size,
-                          identity: id, ingressTime: 0, pose: pose, previous: track)
+                          identity: id, frameHostTime: 0, pose: pose, previous: track)
       XCTAssertEqual(track?.trail.count, index + 1)
     }
   }
@@ -117,13 +117,13 @@ final class RacketTrackTests: XCTestCase {
       let third = trackIdentity(2, source: source, generation: generation)
       let left = CGPoint(x: 0.15, y: 0.60), right = CGPoint(x: 0.80, y: 0.60)
       let before = RacketTrack(landmarks: landmarks(), orientedSize: size, identity: first,
-        ingressTime: 0, pose: shoulderPose(first, center: left, span: 0.08), previous: nil)
+        frameHostTime: 0, pose: shoulderPose(first, center: left, span: 0.08), previous: nil)
       let invalidPose = shoulderPose(useObsoletePose ? first : second, center: right, span: 0.08,
                                      confidence: useObsoletePose ? 0.9 : 0.2)
       let invalid = RacketTrack(landmarks: landmarks(), orientedSize: size, identity: second,
-                                ingressTime: 0, pose: invalidPose, previous: before)
+                                frameHostTime: 0, pose: invalidPose, previous: before)
       let after = RacketTrack(landmarks: landmarks(), orientedSize: size, identity: third,
-        ingressTime: 0, pose: shoulderPose(third, center: right, span: 0.08), previous: invalid)
+        frameHostTime: 0, pose: shoulderPose(third, center: right, span: 0.08), previous: invalid)
       XCTAssertEqual(invalid.trail.count, 2)
       XCTAssertEqual(after.trail.count, 3)
     }
@@ -219,6 +219,103 @@ final class RacketTrackTests: XCTestCase {
     XCTAssertTrue(manager.process(input: frame(try AnalysisFixture.pixels(), 0, source: UUID())))
     XCTAssertNil(manager.racketTrack)
     XCTAssertEqual(manager.diagnostics.currentLeases, 0)
+  }
+
+  func testLiveRacketDeadlinesUseCaptureTimeAndReleaseLease_WhenWorkRunsLate() throws {
+    let source = UUID()
+    let buffer = try AnalysisFixture.pixels()
+    let hits = landmarks()
+    var now = 10.0
+    var poseCost = 0.0
+    var poseCount = 0, inferenceCount = 0
+    var publications: [() -> Void] = []
+    let manager = BallDetectionManager(dependencies: .init(analyze: { _, _, _ in
+      .init(samples: nil, position: nil)
+    }, extractRacketPose: { _, identity in
+      poseCount += 1
+      now += poseCost
+      return .init(identity: identity, joints: [:])
+    }, analyzeRacket: { _, _ in
+      inferenceCount += 1
+      return hits
+    }, now: { now }, worker: { $0() }, publication: { publications.append($0) }))
+    manager.setAnalysisMode(.racket)
+    publications.removeFirst()()
+
+    func input(_ index: Int64, age: Double) -> BallDetectionManager.Input {
+      .init(pixelBuffer: buffer, sourceTime: CMTime(value: index, timescale: 30),
+            orientation: .up, sourceID: source, ingressTime: now, captureHostTime: now - age)
+    }
+    XCTAssertTrue(manager.process(input: input(0, age: 0.15)))
+    publications.removeFirst()()
+    XCTAssertEqual(poseCount, 0)
+    XCTAssertEqual(inferenceCount, 0)
+
+    poseCost = 0.10
+    XCTAssertTrue(manager.process(input: input(1, age: 0.05)))
+    publications.removeFirst()()
+    XCTAssertEqual(poseCount, 1)
+    XCTAssertEqual(inferenceCount, 0)
+
+    poseCost = 0
+    XCTAssertTrue(manager.process(input: input(2, age: 0.05)))
+    now += 0.10
+    publications.removeFirst()()
+    XCTAssertEqual(inferenceCount, 1)
+    XCTAssertNil(manager.racketTrack)
+
+    let fresh = input(3, age: 0.04)
+    XCTAssertTrue(manager.process(input: fresh))
+    publications.removeFirst()()
+    XCTAssertEqual(manager.racketTrack?.frameHostTime, fresh.captureHostTime)
+    let timing = manager.racketTimingSnapshot(at: now)
+    XCTAssertEqual(try XCTUnwrap(timing.p95Milliseconds), 150, accuracy: 0.01)
+    XCTAssertEqual(timing.overlaysPerSecond, 1)
+
+    var inspected: RacketLandmarks?
+    XCTAssertTrue(manager.inspectRacket(input: input(0, age: 10),
+                                        expectedGeneration: manager.admissionGeneration) { inspected = $0 })
+    publications.removeFirst()()
+    XCTAssertEqual(inspected?.tip.point, hits.tip.point)
+    XCTAssertEqual(manager.racketTimingSnapshot(at: now).overlaysPerSecond, 1)
+    manager.resetTrackingState()
+    XCTAssertNil(manager.racketTimingSnapshot(at: now).p95Milliseconds)
+    publications.removeFirst()()
+    XCTAssertEqual(manager.diagnostics.currentLeases, 0)
+  }
+
+  func testRacketPreloadRunsOnceOnWorker_WhenActiveSourceChanges() {
+    var jobs: [() -> Void] = []
+    var loads = 0
+    let manager = BallDetectionManager(dependencies: .init(analyze: { _, _, _ in
+      XCTFail("Preloading must not run a prediction")
+      return .init(samples: nil, position: nil)
+    }, preloadRacket: { loads += 1 }, worker: { jobs.append($0) }, publication: { $0() }))
+
+    manager.setRacketPreloadActive(true)
+    manager.setAnalysisMode(.backhand)
+    manager.setRacketPreloadActive(true)
+    XCTAssertTrue(jobs.isEmpty)
+    manager.setAnalysisMode(.racket)
+    manager.setRacketPreloadActive(true)
+    manager.setRacketPreloadActive(true)
+    XCTAssertEqual(jobs.count, 1)
+    XCTAssertEqual(loads, 0)
+    manager.setRacketPreloadActive(false)
+    jobs.removeFirst()()
+    XCTAssertEqual(loads, 0)
+
+    manager.setRacketPreloadActive(true)
+    XCTAssertEqual(jobs.count, 1)
+    jobs.removeFirst()()
+    XCTAssertEqual(loads, 1)
+    manager.setAnalysisMode(.serve)
+    manager.setRacketPreloadActive(false)
+    manager.resetTrackingState()
+    manager.setAnalysisMode(.racket)
+    manager.setRacketPreloadActive(true)
+    XCTAssertTrue(jobs.isEmpty)
+    XCTAssertEqual(manager.diagnostics.admitted, 0)
   }
 
   private func landmarks(tip: CGPoint = CGPoint(x: 0.3, y: 0.7)) -> RacketLandmarks {

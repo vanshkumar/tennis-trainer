@@ -23,6 +23,22 @@ On the iPhone 17 Pro simulator, both models ran on all 320 checked frames with s
 
 The shipped proposal model stores weights at half precision and computes with full-precision activations. The app uses CPU and GPU compute for that model. In native replay the compressed model preserved all 249 outcomes from the full-precision box reference across the 124 practice views, 96 controls and 29 gradable MIT groundstroke frames. On the Mac, the app's pose-plus-detector p95 was 21–29 ms across cohorts. Live iPhone performance and the 80% per-stroke target remain unverified for this experimental build.
 
+### Live tracking latency
+
+Two native M5 Pro runs fed the original MP4 frames to build 12’s Swift analysis scheduler at their recorded timestamps. The scheduler dropped arrivals while a frame was in flight and published results on the main queue. The warm p95 below measures frame arrival through publication across all admitted frames after the first startup frame. The update rate counts each fresh overlay published, including misplaced ones. The elapsed time for that rate includes startup.
+
+| Footage | Source fps | Warm p95 | Fresh overlays/s | Longest gap between overlays |
+| --- | ---: | ---: | ---: | ---: |
+| UGA side-view forehand, 720p | 24 | 33–34 ms | 21.2–21.4 | 468 ms |
+| MIT forehand and backhand practice | 15 | 41–44 ms | 10.3–12.1 | 999 ms |
+| CalTennis wide match view, 1080p | 60 | 30–33 ms | 2.3 | 573 ms |
+
+The first visible MIT forehand overlay took 1.91 seconds on the first launch and 0.37 seconds on the repeat. Most of the first launch’s initial frame time was spent in the detector’s first invocation. A second pair of runs with capture-age handling and early expiry checks produced 21.1–21.4 overlays/s on UGA and 2.3–2.7/s on CalTennis. All four replays graded the same 16 of 29 MIT rackets correctly. These measurements exclude physical camera delivery and screen presentation. [UGA practice footage](https://open.online.uga.edu/tennis/chapter/forehandandbackhand/) · [MIT practice footage](https://ocw.mit.edu/courses/pe-710-tennis-spring-2007/pages/video/) · [CalTennis](https://huggingface.co/datasets/demalenk/caltennis)
+
+Selecting Racket now starts loading the active source’s models on its analysis worker. In a separate MIT forehand replay, the first launch spent 1.64 seconds loading in the background. With capture started after loading finished, the first line appeared 0.38 seconds after the first delivered frame, or 2.02 seconds after drill selection. A cached repeat spent 38 ms loading and drew the first line 0.42 seconds after selection.
+
+In Live Camera → Racket, **Frame age (p95)** measures the time from the camera sample’s timestamp to its result on the main thread for completed analyses in the preceding second. Misses and late completions count. A dash means that window had no usable capture timestamps. **Fresh overlays/s** counts new lines accepted for display in the same window. Both readings can be taken on the tester’s own iPhone. The 125 ms expiry uses capture time when available and falls back to callback time if the session clock is unavailable.
+
 ## Local research baseline and earlier clip trials
 
 
