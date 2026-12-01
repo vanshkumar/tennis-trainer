@@ -154,6 +154,28 @@ final class VideoPlayerManagerTests: XCTestCase {
     defer { try? FileManager.default.removeItem(at: url) }
     try await writeMovie(to: url)
     var manager: VideoPlayerManager? = VideoPlayerManager()
+    var holdRacketWork = false
+    var heldRacketWork: (() -> Void)?
+    var racketWorkerStarted: XCTestExpectation?
+    var racketTimes: [CMTime] = []
+    let trackedTip = CGPoint(x: 0.7, y: 0.8)
+    let analysis = BallDetectionManager(dependencies: .init(
+      analyze: { _, _, _ in .init(samples: nil, position: nil) },
+      analyzeRacket: { input, _ in
+        racketTimes.append(input.sourceTime)
+        return .init(tip: .init(point: trackedTip, confidence: 1),
+                     grip: .init(point: CGPoint(x: 0.4, y: 0.5), confidence: 1))
+      },
+      worker: { job in
+        if holdRacketWork {
+          heldRacketWork = job
+          racketWorkerStarted?.fulfill()
+        } else {
+          job()
+        }
+      }, publication: { $0() }))
+    analysis.setAnalysisMode(.racket)
+    manager!.ballDetectionManager = analysis
     weak var probe = manager
     let loaded = expectation(description: "real ready paused item")
     var observation: AnyCancellable? = manager!.$playbackState.filter { $0 == .paused }.prefix(1).sink { _ in loaded.fulfill() }
@@ -180,6 +202,38 @@ final class VideoPlayerManagerTests: XCTestCase {
     XCTAssertEqual(CMTimeGetSeconds(reference.pose.identity.sourceTime), 0.5, accuracy: 1.0 / 30)
     XCTAssertEqual(reference.orientedSize, CGSize(width: 64, height: 64))
     XCTAssertEqual(manager!.playbackState, .paused, "Reading a reference must not start playback")
+
+    let inspected = expectation(description: "racket landmarks on the decoded still")
+    observation = manager!.$racketInspection.compactMap { $0 }.prefix(1).sink { _ in inspected.fulfill() }
+    manager!.inspectRacketFrame()
+    await fulfillment(of: [inspected], timeout: 5)
+    observation = nil
+    let inspection = try XCTUnwrap(manager!.racketInspection)
+    XCTAssertEqual(inspection.image.width, 64)
+    XCTAssertEqual(inspection.image.height, 64)
+    XCTAssertEqual(inspection.landmarks?.tip.point, trackedTip)
+    XCTAssertEqual(racketTimes, [inspection.time])
+    XCTAssertEqual(inspection.time, reference.pose.identity.sourceTime)
+    XCTAssertNil(analysis.racketTrack, "A still frame cannot start a streaming trail")
+
+    holdRacketWork = true
+    let held = expectation(description: "paused-frame inference admitted")
+    racketWorkerStarted = held
+    manager!.inspectRacketFrame()
+    await fulfillment(of: [held], timeout: 5)
+    let soughtAgain = expectation(description: "seek retires the previous still")
+    observation = manager!.$playbackState.dropFirst().filter { $0 == .paused }.prefix(1)
+      .sink { _ in soughtAgain.fulfill() }
+    manager!.seek(to: 0.6)
+    await fulfillment(of: [soughtAgain], timeout: 5)
+    observation = nil
+    heldRacketWork?()
+    heldRacketWork = nil
+    holdRacketWork = false
+    XCTAssertNil(manager!.racketInspection)
+    XCTAssertFalse(manager!.isInspectingRacket)
+    XCTAssertEqual(racketTimes, [inspection.time])
+
     let ended = expectation(description: "real end notification")
     observation = manager!.$playbackState.filter { $0 == .ended }.prefix(1).sink { _ in ended.fulfill() }
     manager!.play()

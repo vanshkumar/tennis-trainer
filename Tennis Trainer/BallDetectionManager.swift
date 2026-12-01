@@ -6,12 +6,35 @@ import QuartzCore
 import ImageIO
 
 final class BallDetectionManager: ObservableObject {
+  enum AnalysisMode {
+    case serve, backhand, racket
+  }
+
   struct Input {
     let pixelBuffer: CVPixelBuffer
     let sourceTime: CMTime
     let orientation: CGImagePropertyOrientation
     let sourceID: UUID
-    let ingressTime = CACurrentMediaTime()
+    let ingressTime: CFTimeInterval
+
+    init(pixelBuffer: CVPixelBuffer, sourceTime: CMTime, orientation: CGImagePropertyOrientation,
+         sourceID: UUID, ingressTime: CFTimeInterval = CACurrentMediaTime()) {
+      self.pixelBuffer = pixelBuffer
+      self.sourceTime = sourceTime
+      self.orientation = orientation
+      self.sourceID = sourceID
+      self.ingressTime = ingressTime
+    }
+
+    var orientedSize: CGSize {
+      let width = CVPixelBufferGetWidth(pixelBuffer), height = CVPixelBufferGetHeight(pixelBuffer)
+      switch orientation {
+      case .left, .leftMirrored, .right, .rightMirrored:
+        return CGSize(width: height, height: width)
+      default:
+        return CGSize(width: width, height: height)
+      }
+    }
   }
 
   struct FrameIdentity: Equatable {
@@ -31,6 +54,8 @@ final class BallDetectionManager: ObservableObject {
     var extractPose: (Input, FrameIdentity) -> PoseDetectionManager.FramePose = { _, identity in
       .init(identity: identity, joints: [:])
     }
+    var extractRacketPose: ((Input, FrameIdentity) -> PoseDetectionManager.FramePose)? = nil
+    var analyzeRacket: (Input, PoseDetectionManager.FramePose) -> RacketLandmarks? = { _, _ in nil }
     var publishPose: (PoseDetectionManager.FramePose) -> Void = { _ in }
     var reset: () -> Void = {}
     var bufferDiagnostics: () -> GridTrackNetDetector.Diagnostics = { .init(ringCount: 0, uniquePreparedBufferCount: 0) }
@@ -67,7 +92,7 @@ final class BallDetectionManager: ObservableObject {
     var lastTime: CMTime?
     var lease: Lease?
     var needsReset = false
-    var poseOnly = false
+    var analysisMode: AnalysisMode = .serve
     var diagnostics = Diagnostics()
 
     func isCurrent(_ identity: FrameIdentity) -> Bool {
@@ -111,6 +136,7 @@ final class BallDetectionManager: ObservableObject {
   }
 
   @Published var ballPosition: CGPoint?
+  @Published private(set) var racketTrack: RacketTrack?
   var onBallTrack: (([GridTrackNetDetector.Sample]) -> Void)?
   var onApex: (() -> Void)?
   var onFrameProcessed: (() -> Void)?
@@ -144,12 +170,16 @@ final class BallDetectionManager: ObservableObject {
   }
 
   // Change while ingress is stopped; camera/video then reopen a fresh generation.
-  func setPoseOnly(_ enabled: Bool) {
+  func setAnalysisMode(_ mode: AnalysisMode) {
     state.lock.lock()
     defer { state.lock.unlock() }
-    guard state.poseOnly != enabled else { return }
-    state.poseOnly = enabled
+    guard state.analysisMode != mode else { return }
+    state.analysisMode = mode
     resetTrackingState()
+  }
+
+  func setPoseOnly(_ enabled: Bool) {
+    setAnalysisMode(enabled ? .backhand : .serve)
   }
 
   convenience init(poseDetectionManager: PoseDetectionManager?, overlayTIndex: Int = 2,
@@ -163,6 +193,7 @@ final class BallDetectionManager: ObservableObject {
     // Only the production initializer evaluates these real backend constructors.
     let grid = GridTrackNetDetector()
     let color = ColorKalmanBallDetector()
+    let racket = RacketDetector()
     let queue = DispatchQueue(label: "ml.ball.analysis", qos: .userInitiated)
     return Dependencies(analyze: { input, identity, framePose in
       switch AppConfig.ballDetectionMethod {
@@ -182,6 +213,13 @@ final class BallDetectionManager: ObservableObject {
     }, extractPose: { input, identity in
       pose?.extractPose(in: input.pixelBuffer, orientation: input.orientation, identity: identity)
         ?? .init(identity: identity, joints: [:])
+    }, extractRacketPose: { input, identity in
+      guard RacketDetector.isAvailable else { return .init(identity: identity, joints: [:]) }
+      return pose?.extractPose(in: input.pixelBuffer, orientation: input.orientation,
+                              identity: identity, foregroundIn: input.orientedSize)
+        ?? .init(identity: identity, joints: [:])
+    }, analyzeRacket: { input, framePose in
+      racket.detect(in: input.pixelBuffer, orientation: input.orientation, pose: framePose)
     }, publishPose: { pose?.publish($0) }, reset: { grid.clear(); color.reset() },
     bufferDiagnostics: { grid.diagnostics },
     worker: { queue.async(execute: $0) }, publication: { DispatchQueue.main.async(execute: $0) })
@@ -189,58 +227,89 @@ final class BallDetectionManager: ObservableObject {
 
   @discardableResult
   func process(input: Input, expectedGeneration: UUID? = nil) -> Bool {
+    admit(input, expectedGeneration: expectedGeneration, inspection: nil)
+  }
+
+  @discardableResult
+  func inspectRacket(input: Input, expectedGeneration: UUID,
+                     completion: @escaping (RacketLandmarks?) -> Void) -> Bool {
+    admit(input, expectedGeneration: expectedGeneration, inspection: completion)
+  }
+
+  private func admit(_ input: Input, expectedGeneration: UUID?,
+                     inspection: ((RacketLandmarks?) -> Void)?) -> Bool {
     state.lock.lock()
+    let mode = state.analysisMode
+    let streamsFrame = inspection == nil
     guard expectedGeneration == nil || expectedGeneration == state.generation,
+          streamsFrame || mode == .racket,
           state.lease == nil, input.sourceTime.isValid, input.sourceTime.isNumeric,
           CMTimeGetSeconds(input.sourceTime).isFinite,
           state.sourceID == nil || state.sourceID == input.sourceID,
-          state.lastTime.map({ CMTimeCompare(input.sourceTime, $0) > 0 }) ?? true,
-          state.sequence < UInt64.max else {
+          !streamsFrame || (state.lastTime.map { CMTimeCompare(input.sourceTime, $0) > 0 } ?? true),
+          !streamsFrame || state.sequence < UInt64.max else {
       State.increment(&state.diagnostics.dropped)
       state.lock.unlock()
       return false
     }
     state.sourceID = input.sourceID
-    state.sequence += 1
-    state.lastTime = input.sourceTime
+    if streamsFrame {
+      state.sequence += 1
+      state.lastTime = input.sourceTime
+    }
     let owned = Lease(identity: FrameIdentity(sourceID: input.sourceID,
-      generation: state.generation, sequence: state.sequence, sourceTime: input.sourceTime))
+      generation: state.generation, sequence: streamsFrame ? state.sequence : 0, sourceTime: input.sourceTime))
     state.reserve(owned)
-    let poseOnly = state.poseOnly
     State.increment(&state.diagnostics.admitted)
     state.lock.unlock()
 
     let state = self.state
     let dependencies = self.dependencies
     dependencies.worker { [weak self, state, dependencies] in
-      guard self != nil else { state.release(owned); return }
+      guard self != nil else {
+        state.release(owned)
+        if let inspection { dependencies.publication { inspection(nil) } }
+        return
+      }
       if state.takeReset() { dependencies.reset() }
       state.lock.lock()
       let current = state.isCurrent(owned.identity)
       state.lock.unlock()
       var pose = PoseDetectionManager.FramePose(identity: owned.identity, joints: [:])
       var result: Analysis?
+      var landmarks: RacketLandmarks?
       if current {
-        let extracted = dependencies.extractPose(input, owned.identity)
+        let extractPose = mode == .racket
+          ? dependencies.extractRacketPose ?? dependencies.extractPose : dependencies.extractPose
+        let extracted = extractPose(input, owned.identity)
         // A mismatched pose is missing, never a substitute for this frame.
         pose = AnalysisFrame.Metadata.associatedPose(extracted, identity: owned.identity)
-        if !poseOnly { result = try? dependencies.analyze(input, owned.identity, pose) }
+        switch mode {
+        case .serve:
+          result = try? dependencies.analyze(input, owned.identity, pose)
+        case .backhand:
+          break
+        case .racket:
+          state.lock.lock()
+          let stillCurrent = state.isCurrent(owned.identity)
+          state.lock.unlock()
+          if stillCurrent {
+            landmarks = autoreleasepool { dependencies.analyzeRacket(input, pose) }
+          }
+        }
       }
       if state.takeReset() { dependencies.reset() }
       state.markPublication()
       // Capture value results only: this closure does not retain Input/pixels/tensors.
-      let completedPose = pose
       let completedResult = result
-      let rawSize = CGSize(width: CVPixelBufferGetWidth(input.pixelBuffer),
-                           height: CVPixelBufferGetHeight(input.pixelBuffer))
-      let rotates = [.left, .leftMirrored, .right, .rightMirrored].contains(input.orientation)
+      let completedLandmarks = landmarks.flatMap { RacketTrack.isValid($0) ? $0 : nil }
       let observation = PoseDetectionManager.FrameObservation(pose: pose,
-        orientedSize: rotates ? CGSize(width: rawSize.height, height: rawSize.width) : rawSize,
-        ingressTime: input.ingressTime)
+        orientedSize: input.orientedSize, ingressTime: input.ingressTime)
       dependencies.publication { [weak self, state] in
         defer { state.release(owned) }
-        guard let self else { return }
-        self.publish(completedResult, pose: completedPose, observation: observation, lease: owned)
+        guard let self else { inspection?(nil); return }
+        self.publish(completedResult, landmarks: completedLandmarks, mode: mode,
+                     observation: observation, lease: owned, inspection: inspection)
       }
     }
     return true
@@ -252,17 +321,40 @@ final class BallDetectionManager: ObservableObject {
     return state.generation
   }
 
-  private func publish(_ result: Analysis?, pose: PoseDetectionManager.FramePose,
-                       observation: PoseDetectionManager.FrameObservation, lease: Lease) {
+  private func publish(_ result: Analysis?, landmarks: RacketLandmarks?, mode: AnalysisMode,
+                       observation: PoseDetectionManager.FrameObservation, lease: Lease,
+                       inspection: ((RacketLandmarks?) -> Void)?) {
     // Serializes reset against the short effect batch, never against Vision/model work.
     // Recursive locking permits a UI/callback subscriber to invalidate synchronously.
     state.lock.lock()
     defer { state.lock.unlock() }
-    guard state.lease?.id == lease.id else { return }
+    guard state.lease?.id == lease.id else { inspection?(nil); return }
     State.increment(&state.diagnostics.completed)
-    guard state.isCurrent(lease.identity) else { clearPublishedValues(); return }
+    guard state.isCurrent(lease.identity) else {
+      clearPublishedValues()
+      inspection?(nil)
+      return
+    }
+    if let inspection {
+      inspection(landmarks)
+      // Inspection publication can cancel or otherwise retire its own analysis.
+      if !state.isCurrent(lease.identity) { clearPublishedValues() }
+      return
+    }
+    if mode == .racket {
+      if let landmarks, CACurrentMediaTime() - observation.ingressTime <= RacketTrack.maximumAge {
+        racketTrack = RacketTrack(landmarks: landmarks, orientedSize: observation.orientedSize,
+          identity: lease.identity, ingressTime: observation.ingressTime, pose: observation.pose, previous: racketTrack)
+      } else if racketTrack != nil {
+        racketTrack = nil
+      }
+      guard state.isCurrent(lease.identity) else { clearPublishedValues(); return }
+      onFrameProcessed?()
+      if !state.isCurrent(lease.identity) { clearPublishedValues() }
+      return
+    }
     apexDetector.reset(sourceID: lease.identity.sourceID, generation: lease.identity.generation)
-    dependencies.publishPose(pose)
+    dependencies.publishPose(observation.pose)
     guard state.isCurrent(lease.identity) else { clearPublishedValues(); return }
     onPoseFrame?(observation)
     guard state.isCurrent(lease.identity) else { clearPublishedValues(); return }
@@ -282,6 +374,7 @@ final class BallDetectionManager: ObservableObject {
   private func clearPublishedValues() {
     apexDetector.reset(sourceID: state.sourceID ?? compatibilitySourceID, generation: state.generation)
     ballPosition = nil
+    if racketTrack != nil { racketTrack = nil }
     dependencies.publishPose(.init(identity: FrameIdentity(sourceID: state.sourceID ?? compatibilitySourceID,
       generation: state.generation, sequence: 0, sourceTime: .invalid), joints: [:]))
   }

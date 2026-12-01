@@ -5,6 +5,7 @@
 //  Created by Vansh Kumar on 8/20/25.
 //
 
+import CoreMedia
 import SwiftUI
 import Vision
 
@@ -16,6 +17,15 @@ enum AppMode: String, CaseIterable {
 enum PracticeDrill: String, CaseIterable {
     case serve = "Serve"
     case backhand = "Backhand"
+    case racket = "Racket"
+
+    var analysisMode: BallDetectionManager.AnalysisMode {
+        switch self {
+        case .serve: return .serve
+        case .backhand: return .backhand
+        case .racket: return .racket
+        }
+    }
 }
 
 struct ContentView: View {
@@ -113,8 +123,7 @@ struct ContentView: View {
             cameraManager.setupBallDetection(with: cameraPoseManager, factory: AppRuntime.overlayFactory)
             videoPlayerManager.poseDetectionManager = playbackPoseManager
             videoPlayerManager.setupBallDetection(with: playbackPoseManager, factory: AppRuntime.overlayFactory)
-            cameraManager.ballDetectionManager?.setPoseOnly(currentDrill == .backhand)
-            videoPlayerManager.ballDetectionManager?.setPoseOnly(currentDrill == .backhand)
+            updateAnalysisMode()
             cameraManager.ballDetectionManager?.onPoseFrame = { observation in
                 guard currentDrill == .backhand, currentMode == .liveCamera,
                       cameraManager.isRecording, scenePhase == .active else { return }
@@ -225,12 +234,20 @@ struct ContentView: View {
         ZStack {
             if cameraManager.hasPermission {
                 ZStack {
-                    if AppRuntime.practiceUIScenario == nil {
-                        CameraPreview(previewLayer: cameraManager.getPreviewLayer())
-                            .ignoresSafeArea()
-                    } else {
-                        Color.black.ignoresSafeArea()
+                    Group {
+                        if AppRuntime.practiceUIScenario == nil {
+                            CameraPreview(previewLayer: cameraManager.getPreviewLayer())
+                        } else {
+                            Color.black
+                        }
                     }
+                    .overlay {
+                        if currentDrill == .racket, cameraManager.isRecording, scenePhase == .active,
+                           let manager = cameraManager.ballDetectionManager {
+                            RacketTrackingOverlay(manager: manager, placement: .fill)
+                        }
+                    }
+                    .ignoresSafeArea()
                     
                     // Right arm joint overlays
                     GeometryReader { geometry in
@@ -285,14 +302,21 @@ struct ContentView: View {
                         
                         Spacer()
                         
-                        VStack(alignment: .trailing) {
+                        if currentDrill == .racket {
+                            Text(racketTrackingAvailable ? "Film from the side with the full racket in view." :
+                                    "Racket tracking model unavailable.")
+                                .foregroundColor(.white)
+                                .font(.caption)
+                                .multilineTextAlignment(.trailing)
+                                .padding(8)
+                                .background(.black.opacity(0.6), in: RoundedRectangle(cornerRadius: 8))
+                        } else {
                             Text("Joints: \(cameraPoseManager.detectedPose.count)")
                                 .foregroundColor(.white)
                                 .font(.caption)
+                                .padding(8)
+                                .background(.black.opacity(0.6), in: RoundedRectangle(cornerRadius: 8))
                         }
-                        .padding(8)
-                        .background(Color.black.opacity(0.6))
-                        .cornerRadius(8)
                     }
                     .padding()
                     
@@ -317,13 +341,15 @@ struct ContentView: View {
                         .clipShape(Circle())
                         .accessibilityIdentifier("camera.captureAction")
                         
-                        Button("Test Beep") {
-                            audioManager.playBeep()
+                        if currentDrill != .racket {
+                            Button("Test Beep") {
+                                audioManager.playBeep()
+                            }
+                            .padding()
+                            .background(Color.blue)
+                            .foregroundColor(.white)
+                            .clipShape(RoundedRectangle(cornerRadius: 8))
                         }
-                        .padding()
-                        .background(Color.blue)
-                        .foregroundColor(.white)
-                        .clipShape(RoundedRectangle(cornerRadius: 8))
                     }
                     .padding()
                 }
@@ -363,13 +389,7 @@ struct ContentView: View {
                 VStack(spacing: 0) {
                     // Video display area with joint overlays
                     ZStack {
-                        Group {
-                            if let playerLayer = videoPlayerManager.getPlayerLayer() {
-                                VideoPlayerView(playerLayer: playerLayer)
-                            } else { Color.black }
-                        }
-                            .aspectRatio(16/9, contentMode: .fit)
-                            .background(Color.black)
+                        playbackPreview
                         
                         // Right arm joint overlays for video
                         GeometryReader { geometry in
@@ -417,9 +437,11 @@ struct ContentView: View {
                                     .foregroundColor(.white)
                                     .font(.caption)
                                     .monospaced()
-                                Text("Joints: \(playbackPoseManager.detectedPose.count)")
-                                    .foregroundColor(.white)
-                                    .font(.caption)
+                                if currentDrill != .racket {
+                                    Text("Joints: \(playbackPoseManager.detectedPose.count)")
+                                        .foregroundColor(.white)
+                                        .font(.caption)
+                                }
                             }
                             .padding(8)
                             .background(Color.black.opacity(0.6))
@@ -466,6 +488,8 @@ struct ContentView: View {
                                 Button("+0.03s") { videoPlayerManager.seek(to: videoPlayerManager.currentTime + 1.0 / 30) }
                             }
                             .disabled(videoPlayerManager.playbackState != .paused || videoPlayerManager.isLoading)
+                        } else if currentDrill == .racket {
+                            racketInspectionControls
                         }
                         HStack(spacing: 20) {
                             Button(videoPlayerManager.playbackState == .ended ? "Replay" :
@@ -535,6 +559,77 @@ struct ContentView: View {
             }.padding()
         }
     }
+
+    private var playbackPreview: some View {
+        let playerLayer = videoPlayerManager.getPlayerLayer()
+        return Group {
+            if let playerLayer { VideoPlayerView(playerLayer: playerLayer) } else { Color.black }
+        }
+        .aspectRatio(16/9, contentMode: .fit)
+        .background(Color.black)
+        .overlay {
+            if currentDrill == .racket, scenePhase == .active {
+                if videoPlayerManager.playbackState == .paused,
+                   let inspection = videoPlayerManager.racketInspection {
+                    Image(decorative: inspection.image, scale: 1, orientation: .up)
+                        .resizable()
+                        .scaledToFit()
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .background(Color.black)
+                        .overlay {
+                            if let landmarks = inspection.landmarks {
+                                RacketOverlayView(landmarks: landmarks,
+                                    orientedSize: CGSize(width: inspection.image.width, height: inspection.image.height),
+                                    trail: [], placement: .fit())
+                            }
+                        }
+                        .allowsHitTesting(false)
+                } else if videoPlayerManager.isPlaying, let manager = videoPlayerManager.ballDetectionManager {
+                    RacketTrackingOverlay(manager: manager, placement: .fit(playerLayer))
+                }
+            }
+        }
+    }
+
+    private var racketTrackingAvailable: Bool {
+        RacketDetector.isAvailable || AppRuntime.practiceUIScenario != nil
+    }
+
+    @ViewBuilder private var racketInspectionControls: some View {
+        if !racketTrackingAvailable {
+            Text("Racket tracking model unavailable.")
+                .foregroundColor(.white)
+                .font(.caption)
+        } else if videoPlayerManager.playbackState == .paused && !videoPlayerManager.isLoading {
+            Button("Inspect Frame") { videoPlayerManager.inspectRacketFrame() }
+                .buttonStyle(.bordered)
+                .tint(.white)
+                .accessibilityIdentifier("racket.inspectFrame")
+                .disabled(videoPlayerManager.isInspectingRacket)
+
+            if videoPlayerManager.isInspectingRacket {
+                ProgressView("Inspecting frame…")
+                    .tint(.white)
+                    .foregroundColor(.white)
+            } else if let message = videoPlayerManager.racketInspectionMessage {
+                Text(message)
+                    .foregroundColor(.white)
+                    .font(.caption)
+            } else if let inspection = videoPlayerManager.racketInspection {
+                Group {
+                    if inspection.landmarks == nil {
+                        Text("Racket not detected")
+                    } else {
+                        Text("Frame at \(inspection.time.seconds, specifier: "%.3f")s")
+                            .monospacedDigit()
+                    }
+                }
+                .foregroundColor(.white)
+                .font(.caption)
+                .accessibilityIdentifier("racket.inspectionStatus")
+            }
+        }
+    }
     
     private func chooseVideo() {
         let request = videoPlayerManager.beginReplacement()
@@ -586,10 +681,14 @@ struct ContentView: View {
         audioManager.cancelPendingBeeps()
         cameraBackhand.resetAttempt()
         playbackBackhand.resetAttempt()
-        cameraManager.ballDetectionManager?.setPoseOnly(currentDrill == .backhand)
-        videoPlayerManager.ballDetectionManager?.setPoseOnly(currentDrill == .backhand)
+        updateAnalysisMode()
         if restartCamera, currentMode == .liveCamera, scenePhase == .active { cameraManager.startCapture() }
         if restartVideo, currentMode == .videoPlayback, scenePhase == .active { videoPlayerManager.play() }
+    }
+
+    private func updateAnalysisMode() {
+        cameraManager.ballDetectionManager?.setAnalysisMode(currentDrill.analysisMode)
+        videoPlayerManager.ballDetectionManager?.setAnalysisMode(currentDrill.analysisMode)
     }
     
     private func formatTime(_ seconds: Double) -> String {

@@ -28,8 +28,14 @@ Select **Backhand** for an experimental **Drive through** movement cue. It works
 
 This first version detects a projected movement, **not impact or shot quality**. A shadow swing can trigger it. Missing arms or large analysis gaps reset the attempt. Phone/audio-route latency and on-court accuracy still need real-device trials. The original serve-reliability milestone remains open.
 
+## Try experimental racket tracking
+
+Select **Racket** in Live Camera or Video Playback. Use a fixed side-oblique view with one foreground player and the full racket in frame. The overlay shows the projected grip-to-tip line and the tip's recent path when both landmarks are visible. In a saved clip, pause and tap **Inspect Frame** to see the landmarks on the decoded still.
+
+The two racket models run on device and are included in the app. Fast edge-on swings and small rackets in wide shots can leave gaps in the overlay. [Clip checks and model credits](docs/references/racket-models.md)
+
 Current scope:
-- Solo serve practice and the experimental backhand drill. Right-handed only for now.
+- Right-handed solo serve practice and the experimental backhand drill, plus racket tracking for groundstrokes and volleys.
 - Portrait orientation only for now, so the full toss is easier to keep in frame.
 - Recommended camera placement: side-on, toss-arm side. Behind-the-player still works for the toss apex but won't carry forward to richer cues.
 

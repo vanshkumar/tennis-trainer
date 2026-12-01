@@ -16,6 +16,10 @@ xcuserdata/
 *.dSYM.zip
 *.dSYM
 
+# Local evaluation models. Checkpoint redistribution terms are unspecified.
+/Tennis Trainer/Models/RacketBoxes.mlpackage/
+/Tennis Trainer/Models/RacketKeypoints.mlpackage/
+
 ## Playgrounds
 timeline.xctimeline
 playground.xcworkspace

@@ -197,3 +197,58 @@
 - Observation: The original setup help depended on text and an arm diagram that stayed empty until tracking worked. The in-app guide now shows camera placement, ready/checkpoint examples, the required ready–backswing–forward sequence, and a same-target sound-off/on trial, with distinct live countdown and paused-video instructions. Opening it pauses practice; changing guide steps resets scroll position. Both focused UI checks and the iPhone Release build passed.
 - Action: Keep the guide reachable above the preview and the pose examples beside calibration controls. Update these visuals alongside any calibration or cue-meaning changes; continue treating the illustrations as examples of the player's own reference, not ideal joint angles or evidence of detection accuracy.
 - Confidence: high
+
+**2026-11-30 — Racket Core ML conversion**
+- Observation: The fully FP16 RacketVision landmark export compiled, but its native output had zero y coordinates and confidence on real racket crops. Mixed precision with FP32 for the SimCC head matched FP32 coordinates on all 25 labeled crops.
+- Action: Preserve mixed precision in the racket exporter and check native prediction values on real crops after changing conversion settings. Keep the two downloaded model packages local while checkpoint redistribution terms are unspecified.
+- Confidence: high
+
+**2026-11-30 — Racket tracking clip check**
+- Observation: Across the first 25 visible online frames, accurate overlays rose from 10 with the full tracker to 22 with hand-labeled crops. Backhand volleys went from 0/6 to 4/6, so crop selection explains much of the overall gap and the landmark model still misses on some backhand volleys.
+- Action: Measure full-frame accuracy and reference-crop accuracy separately when testing a new racket detector. Include normal-speed side-oblique volleys before judging court readiness.
+- Confidence: high
+
+**2026-11-30 — Racket TestFlight confirmation**
+- Observation: Ranking four racket crops improved the first clip set from 10/25 to 17/25 but improved the independent 720p outdoor set only from 13/25 to 15/25. On that new set the landmark model scored 3/6 on forehands even with reference crops. Apple's licensed box model could locate rackets but its box-and-wrist estimate scored 0/25 on the first set.
+- Action: Require a redistributable tip-and-grip model that passes normal-speed forehand clips as well as volleys. Avoid promoting the four-crop experiment or substituting box geometry based on the first clip set.
+- Confidence: high
+
+**2026-11-30 — Racket crop recovery**
+- Observation: Replacing the original selector with wider crops improved the development sets but dropped separate forehands from 9/21 to 8/21. Running wider crops only after an original miss and requiring two crops to agree raised those forehands to 11/21. Exact Swift replay preserved all original overlays.
+- Action: Keep original detections ahead of bounded recovery. Compare newly drawn overlays and changes to existing coordinates separately on new clips before adopting a replacement selector.
+- Confidence: high
+
+**2026-11-30 — Custom racket landmark training**
+- Observation: A compact 2D heatmap model trained from scratch on synthetic rackets and 50 practice frames scored 3/21 on separate forehands with reference crops. Partially labeled RacketVision images raised it to 5/21, while the current model scored 15/21 with reference crops.
+- Action: Use separately recorded forehands to select the landmark model. Keep left-out recording results alongside development scores when scaling up real training data.
+- Confidence: high
+
+**2026-11-30 — Racket grip refinement**
+- Observation: The stringbed-bottom landmark from the existing model pass corrected three UGA grip estimates and two distinct CalTennis frames across centered and wide views. All previously accurate overlays stayed within tolerance. A motion-only fallback at 30 analyzed fps added one correct and eight wrong overlays on separate forehand clips, with three more ambiguous.
+- Action: Keep the measured tip and use same-frame stringbed geometry to refine an accepted grip. Verify geometry in source pixels and count misplaced overlays on the full video when considering a fallback that fills misses.
+- Confidence: high
+
+**2026-11-30 — Replaying racket crop changes**
+- Observation: On 30 fresh Mendeley frames the native Core Image player-crop retry recovered two rackets without adding a wrong overlay. The same crop geometry saved through Pillow produced two additional wrong overlays. On 21 separately selected hard misses the native retry added two correct and two misplaced overlays.
+- Action: Replay the exact Core Image crop and pose pipeline on separate misses before enabling a recovery. Keep the original source frame and timestamp as the reference for both implementations.
+- Confidence: high
+
+**2026-11-30 — Racket player selection and trails**
+- Observation: When the Washington State hitter turned side-on, shoulder width favored the waiting coach. Arm extension recovered three successive frames of that volley. At the next frame, selection moved 408 pixels between players in 33 ms. Seven later held-out frames from the same lesson all remained misses, even though four had an accurate racket when replayed with individual players' wrists.
+- Action: Check player selection separately from landmark placement in multi-person footage. Use shoulder motion to split the tip trail on a player change, and count each distinct stroke when reporting improvements.
+- Confidence: high
+
+**2026-11-30 — Training racket endpoints on practice footage**
+- Observation: The independent DINOv2 model trained on 408 racket annotations placed eight additional overlays correctly across 124 held-out frame views with RF-DETR. It also added eleven misplaced overlays and six false overlays on empty-handed footage. Hidden handles in the COCO and player-action sets have different levels of uncertainty.
+- Action: Keep directly visible butts, hand-estimated butts and unknown handles distinct in the training labels. Compare placement, misses and false overlays on the same full frames when changing the training data.
+- Confidence: high
+
+**2026-11-30 — Exporting the independent endpoint model**
+- Observation: Fusing the 32×32 heatmap decoder into the FP16 Core ML graph returned zero y and confidence on the Mac accelerator. CPU-only inference on the same crop produced both coordinates. Exporting raw heatmaps and decoding the local peak in Swift reproduced the PyTorch RF-DETR result of 39 accurate, 22 misplaced and 63 missed frame views.
+- Action: Check both coordinates and the peak probability on an actual native crop with default Core ML compute units before benchmarking a replacement. Preserve the array strides and use the same 3×3 neighborhood as the training evaluator.
+- Confidence: high
+
+**2026-11-30 — Shipping the trained racket detector**
+- Observation: Accelerating RF-DETR with mixed-precision activations changed three correct clip outcomes. Storing its weights in FP16 while retaining FP32 computation on CPU/GPU reproduced all 249 reference decisions with a 61 MB weight file. The final integrated Mac replay scored 17/29 on decoded MIT PNGs, 16/29 when AVAssetReader decoded the original MP4s and 46/124 across the harder frame views.
+- Action: Replay the actual image-input Core ML packages and the app's Swift preprocessing on the labeled frames after changing RF-DETR precision. Check the compressed file size and the individual frame outcomes before selecting the release package.
+- Confidence: high

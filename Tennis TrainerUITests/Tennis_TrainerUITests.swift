@@ -144,6 +144,30 @@ final class Tennis_TrainerUITests: XCTestCase {
     }
 
     @MainActor
+    func testRacketDrillShowsInspectionOnlyWhilePaused() {
+        let app = XCUIApplication()
+        app.launchArguments = ["--practice-ui-scenario", "playback-overlay"]
+        app.launch()
+        let beep = app.buttons["Test Beep"]
+        XCTAssertTrue(beep.waitForExistence(timeout: 5))
+        app.buttons["Racket"].tap()
+        XCTAssertTrue(app.buttons["camera.captureAction"].exists)
+        XCTAssertFalse(beep.exists)
+
+        app.buttons["Video Playback"].tap()
+        let inspect = app.buttons["racket.inspectFrame"]
+        let playPause = app.buttons["playback.action"]
+        XCTAssertTrue(inspect.waitForExistence(timeout: 5))
+        XCTAssertTrue(inspect.isEnabled)
+        playPause.tap()
+        assertLabel(app.staticTexts["playback.status"], "Playing")
+        XCTAssertFalse(inspect.exists)
+        playPause.tap()
+        assertLabel(app.staticTexts["playback.status"], "Paused")
+        XCTAssertTrue(inspect.isEnabled)
+    }
+
+    @MainActor
     func testVisibleOverlayClearOnStopAndPause() throws {
         let app = XCUIApplication()
         app.launchArguments = ["--practice-ui-scenario", "playback-overlay"]

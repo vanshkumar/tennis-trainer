@@ -93,8 +93,19 @@ final class VideoPlayerManager: ObservableObject {
         }
       }
     }
+    struct RacketInspection {
+      let image: CGImage
+      let time: CMTime
+      let landmarks: RacketLandmarks?
+    }
+
     @Published private(set) var playbackState: PlaybackState = .empty
     @Published private(set) var playRequested = false
+    @Published private(set) var racketInspection: RacketInspection?
+    @Published private(set) var isInspectingRacket = false
+    @Published private(set) var racketInspectionMessage: String?
+    private var racketInspectionID: UUID?
+    private var racketInspectionRead: Task<Void, Never>?
     private var loadID = UUID()
     private var seekID: UUID?
     private var failedSeekTarget: Double?
@@ -456,18 +467,13 @@ final class VideoPlayerManager: ObservableObject {
       -> PoseDetectionManager.FrameObservation = PoseDetectionManager.calibrationObservation(in:identity:))
       async throws -> PoseDetectionManager.FrameObservation {
       guard contextActive, playbackState == .paused, !isLoading, seekID == nil,
-            let handle = media?.lease(), let position = finitePosition() else {
+            let handle = media?.lease(), let position = finitePositionTime() else {
         throw CalibrationError.notPaused
       }
       let source = sourceID, load = loadID, run = frameRun
       // Retain the imported file until both image generation and Vision have finished.
       defer { withExtendedLifetime(handle) {} }
-      let generator = AVAssetImageGenerator(asset: AVURLAsset(url: handle.url))
-      generator.appliesPreferredTrackTransform = true
-      generator.maximumSize = CGSize(width: 1280, height: 1280)
-      generator.requestedTimeToleranceBefore = .zero
-      generator.requestedTimeToleranceAfter = .zero
-      let result = try await generator.image(at: CMTime(seconds: position, preferredTimescale: 600))
+      let result = try await Self.readPausedFrame(at: position, url: handle.url)
       let identity = BallDetectionManager.FrameIdentity(sourceID: source, generation: run,
         sequence: 1, sourceTime: result.actualTime)
       let observation = try await Task.detached(priority: .userInitiated) {
@@ -479,6 +485,78 @@ final class VideoPlayerManager: ObservableObject {
         throw CalibrationError.changed
       }
       return observation
+    }
+
+    @MainActor
+    func inspectRacketFrame() {
+      guard contextActive, playbackState == .paused, !isLoading, seekID == nil,
+            failedSeekTarget == nil, !isInspectingRacket, let handle = media?.lease(),
+            let manager = ballDetectionManager, let position = finitePositionTime() else { return }
+      guard racketInspectionRead == nil else {
+        racketInspectionMessage = "Try again in a moment."
+        return
+      }
+
+      let request = UUID()
+      let source = sourceID
+      let generation = manager.admissionGeneration
+      racketInspectionID = request
+      racketInspection = nil
+      racketInspectionMessage = nil
+      isInspectingRacket = true
+      racketInspectionRead = Task { [weak self, weak manager, handle] in
+        defer {
+          self?.racketInspectionRead = nil
+          withExtendedLifetime(handle) {}
+        }
+        do {
+          let frame = try await Self.readPausedFrame(at: position, url: handle.url)
+          try Task.checkCancellation()
+          guard let self, self.racketInspectionID == request else { return }
+          guard let pixels = PixelBufferScaler.shared.copy(frame.image), let manager else {
+            self.failRacketInspection("Could not inspect this frame.")
+            return
+          }
+          let input = BallDetectionManager.Input(pixelBuffer: pixels, sourceTime: frame.actualTime,
+                                                orientation: .up, sourceID: source)
+          let admitted = manager.inspectRacket(input: input, expectedGeneration: generation) { [weak self] landmarks in
+            guard let self, self.racketInspectionID == request else { return }
+            self.racketInspectionID = nil
+            self.isInspectingRacket = false
+            self.racketInspection = RacketInspection(image: frame.image, time: frame.actualTime, landmarks: landmarks)
+          }
+          if !admitted, self.racketInspectionID == request {
+            self.failRacketInspection("Tracking is busy. Try again.")
+          }
+        } catch {
+          guard let self, self.racketInspectionID == request else { return }
+          self.failRacketInspection("Could not read this frame.")
+        }
+      }
+    }
+
+    private static func readPausedFrame(at time: CMTime, url: URL) async throws
+      -> (image: CGImage, actualTime: CMTime) {
+      let generator = AVAssetImageGenerator(asset: AVURLAsset(url: url))
+      generator.appliesPreferredTrackTransform = true
+      generator.maximumSize = CGSize(width: 1280, height: 1280)
+      generator.requestedTimeToleranceBefore = .zero
+      generator.requestedTimeToleranceAfter = .zero
+      return try await generator.image(at: time)
+    }
+
+    private func failRacketInspection(_ message: String) {
+      racketInspectionID = nil
+      isInspectingRacket = false
+      racketInspectionMessage = message
+    }
+
+    private func clearRacketInspection() {
+      racketInspectionID = nil
+      racketInspectionRead?.cancel()
+      if isInspectingRacket { isInspectingRacket = false }
+      if racketInspection != nil { racketInspection = nil }
+      if racketInspectionMessage != nil { racketInspectionMessage = nil }
     }
 
     private static func orientation(for transform: CGAffineTransform) -> CGImagePropertyOrientation {
@@ -517,10 +595,16 @@ final class VideoPlayerManager: ObservableObject {
     }
 
     private func finitePosition() -> Double? {
+      finitePositionTime().map(CMTimeGetSeconds)
+    }
+
+    private func finitePositionTime() -> CMTime? {
       let time = dependencies?.currentTime() ?? player?.currentTime() ?? .invalid
       let seconds = CMTimeGetSeconds(time)
       guard time.isValid, time.isNumeric, seconds.isFinite, duration.isFinite, duration > 0 else { return nil }
-      return min(max(seconds, 0), duration)
+      if seconds < 0 { return .zero }
+      if seconds > duration { return CMTime(seconds: duration, preferredTimescale: 600) }
+      return time
     }
     
     func play() {
@@ -545,6 +629,7 @@ final class VideoPlayerManager: ObservableObject {
           }
           player.play()
         }
+        clearRacketInspection()
         frameRun = UUID()
         ballDetectionManager?.resetTrackingState()
         ingressOpen = true
@@ -561,6 +646,7 @@ final class VideoPlayerManager: ObservableObject {
     }
 
     private func closePlayback() {
+        clearRacketInspection()
         timelineID = nil
         retireEvents?()
         retireEvents = nil

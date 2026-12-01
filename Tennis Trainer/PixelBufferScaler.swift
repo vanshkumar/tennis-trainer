@@ -119,6 +119,12 @@ final class PixelBufferScaler {
         return outPB
     }
 
+    func copy(_ image: CGImage) -> CVPixelBuffer? {
+        guard let pixels = makePixelBuffer(width: image.width, height: image.height) else { return nil }
+        ciContext.render(CIImage(cgImage: image), to: pixels)
+        return pixels
+    }
+
     private func makePixelBuffer(width: Int, height: Int) -> CVPixelBuffer? {
         var dstPB: CVPixelBuffer?
         let attrs: [String: Any] = [
